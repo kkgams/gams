@@ -1443,6 +1443,8 @@
         color: var(--text);
         border: 1px solid var(--border);
         width: min(var(--popup-width, 800px), 100%);
+        /* Let the grid row shrink even when a theme allows visible overflow. */
+        min-height: 0;
         max-height: 100%;
         display: flex;
         flex-direction: column;
