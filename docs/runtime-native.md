@@ -45,6 +45,29 @@ GAMS_RUNTIME=native GAMS_DEVTOOLS=true gams
 Use `--devtools=false` to disable them even when `GAMS_DEVTOOLS=true` is set.
 This option is available only in Native.
 
+## Preview the custom title bar (macOS)
+
+Launch with `gams --custom-titlebar` or `GAMS_CUSTOM_TITLEBAR=true make open`
+from the Host source checkout. Without the opt-in, GAMS keeps native window
+decorations. The native application menu is unchanged.
+
+The Project theme can style `#gams-titlebar` and its
+`[data-window-action="minimize"]`, `[data-window-action="maximize"]`, and
+`[data-window-action="close"]` buttons. `--gams-titlebar-height` sets the
+minimum height (32 CSS px by default). GAMS sizes the workspace using the
+bar's rendered height, including padding and borders. Keep the drag area and
+all three buttons visible and usable.
+
+```css
+@layer theme {
+    #gams-titlebar {
+        --gams-titlebar-height: 48px;
+        background: var(--surface);
+        border-block-end: 2px solid var(--accent);
+    }
+}
+```
+
 ## Use external tools
 
 Enable local connections when starting Native:

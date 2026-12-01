@@ -20,6 +20,7 @@ pub struct Options {
     pub modules_dir: Option<PathBuf>,
     pub plugin_cache_dir: Option<PathBuf>,
     pub devtools: bool,
+    pub custom_titlebar: bool,
     pub rpc: Option<Format>,
     pub format: Format,
 }
@@ -44,7 +45,7 @@ impl Options {
                 None => (arg.as_str(), None),
             };
             let bare_value = match name {
-                "--devtools" => Some("true"),
+                "--devtools" | "--custom-titlebar" => Some("true"),
                 "--rpc" => Some("json"),
                 "--runtime" | "--project-dir" | "--config" | "--modules-dir"
                 | "--plugin-cache-dir" | "--listen" | "--format" => None,
@@ -117,6 +118,13 @@ impl Options {
             selected("--devtools", "GAMS_DEVTOOLS")?,
             "--devtools / GAMS_DEVTOOLS",
         )?;
+        let custom_titlebar = parse_bool(
+            selected("--custom-titlebar", "GAMS_CUSTOM_TITLEBAR")?,
+            "--custom-titlebar / GAMS_CUSTOM_TITLEBAR",
+        )?;
+        if custom_titlebar && (runtime != Runtime::Native || !cfg!(target_os = "macos")) {
+            return Err("--custom-titlebar is only available in the macOS native runtime".into());
+        }
         let rpc = match selected("--rpc", "GAMS_RPC")?.as_deref() {
             None | Some("false") => None,
             Some("true" | "json") => Some(Format::Json),
@@ -149,6 +157,7 @@ impl Options {
             modules_dir,
             plugin_cache_dir,
             devtools,
+            custom_titlebar,
             rpc,
             format,
         }))
@@ -211,6 +220,25 @@ fn parse_bool(value: Option<String>, name: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_titlebar_is_an_opt_in_macos_native_preview() {
+        assert!(!parse(&[], &[]).unwrap().unwrap().custom_titlebar);
+        let env = [("GAMS_CUSTOM_TITLEBAR", "true")];
+        assert!(!parse(&["--custom-titlebar=false"], &env).unwrap().unwrap().custom_titlebar);
+        for args in [&["--runtime", "repl"][..], &["--runtime", "server"][..]] {
+            assert!(parse(args, &env).unwrap_err().contains("macOS native"));
+        }
+        for (args, env) in [(&["--custom-titlebar"][..], &[][..]), (&[][..], &env[..])] {
+            if cfg!(target_os = "macos") {
+                assert!(parse(args, env).unwrap().unwrap().custom_titlebar);
+            } else {
+                assert!(parse(args, env).unwrap_err().contains("macOS native"));
+            }
+        }
+        assert!(parse(&["--custom-titlebar=yes"], &[]).unwrap_err().contains("true or false"));
+    }
+
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<Option<Options>, String> {
         Options::parse(args.iter().map(|arg| (*arg).to_owned()), |name| {
             env.iter()

@@ -281,6 +281,7 @@ const STARTUP_HELP: &str = "GAMS startup options (argument / environment variabl
   --modules-dir ABSOLUTE_PATH       GAMS_MODULES_DIR
   --plugin-cache-dir PATH           GAMS_WASMTIME_CACHE_DIR
   --devtools[=true|false]           GAMS_DEVTOOLS (Native only; default: false)
+  --custom-titlebar[=true|false]    GAMS_CUSTOM_TITLEBAR (macOS Native preview; default: false)
   --rpc[=json|human|false]          GAMS_RPC (Native only; default: false)
   --format json|human              GAMS_FORMAT (REPL only; default: json)
   --listen HOST:PORT                GAMS_LISTEN_ADDR (WebServer only)
@@ -464,6 +465,14 @@ fn run_native(options: options::Options) -> anyhow::Result<()> {
 
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let window = if options.custom_titlebar {
+                app.add_capability(include_str!("../capabilities/desktop-titlebar.json"))?;
+                window
+                    .decorations(false)
+                    .initialization_script("globalThis.__GAMS_CUSTOM_TITLEBAR__ = true;")
+            } else {
+                window
+            };
             #[cfg(debug_assertions)]
             let window = window.initialization_script(include_str!("dev-console.js"));
             window

@@ -68,7 +68,7 @@ function startFpsOverlay() {
     el.id = id
     Object.assign(el.style, {
         position: "fixed",
-        top: "8px",
+        top: "calc(var(--_gams-titlebar-rendered-height, 0px) + 8px)",
         left: "8px",
         zIndex: "2147483647",
         padding: "4px 8px",

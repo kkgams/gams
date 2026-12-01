@@ -12,6 +12,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
+      "capabilities": ["default"],
       "csp": null
     }
   },

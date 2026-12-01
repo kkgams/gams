@@ -1,5 +1,47 @@
 @layer reset, base, theme, intent;
 
+/* The released layout Units set inset: 0 inline. Only the desktop Host owns
+   this edge of the workspace when the custom title bar is enabled. */
+:root[data-gams-custom-titlebar] body > ui-layout,
+:root[data-gams-custom-titlebar] #gams-startup {
+    top: var(--_gams-titlebar-rendered-height, 0px) !important;
+}
+
+@layer base {
+    #gams-titlebar {
+        display: flex;
+        align-items: stretch;
+        min-block-size: var(--gams-titlebar-height, 32px);
+        background: var(--surface);
+        color: var(--text);
+        border-block-end: 1px solid var(--border);
+        user-select: none;
+    }
+
+    #gams-titlebar > [data-tauri-drag-region] {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        padding-inline: var(--space-3);
+    }
+
+    #gams-titlebar > div {
+        display: flex;
+        align-items: stretch;
+    }
+
+    #gams-titlebar [data-window-action] {
+        min-inline-size: 32px;
+        min-block-size: 24px;
+        padding: 0 var(--space-2);
+    }
+
+    #gams-titlebar [data-window-action]:focus-visible {
+        outline: 2px solid var(--border-focus);
+        outline-offset: -2px;
+    }
+}
+
 /* Startup visibility, status spacing and readable error/action layout are Host
    invariants, not theme appearance. Keep these outside semantic layers. */
 #gams-startup [hidden] {
