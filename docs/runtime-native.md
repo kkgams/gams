@@ -45,11 +45,12 @@ GAMS_RUNTIME=native GAMS_DEVTOOLS=true gams
 Use `--devtools=false` to disable them even when `GAMS_DEVTOOLS=true` is set.
 This option is available only in Native.
 
-## Preview the custom title bar (macOS)
+## Custom title bar (macOS)
 
-Launch with `gams --custom-titlebar` or `GAMS_CUSTOM_TITLEBAR=true make open`
-from the Host source checkout. Without the opt-in, GAMS keeps native window
-decorations. The native application menu is unchanged.
+GAMS uses the themeable title bar by default on macOS. To restore native window
+decorations, launch with `gams --custom-titlebar=false`, or run
+`GAMS_CUSTOM_TITLEBAR=false make open` from the Host source checkout. The native
+application menu is unchanged, and Windows and Linux still use native decorations.
 
 The Project theme can style `#gams-titlebar` and its
 `[data-window-action="minimize"]`, `[data-window-action="maximize"]`, and

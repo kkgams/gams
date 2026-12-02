@@ -281,7 +281,7 @@ const STARTUP_HELP: &str = "GAMS startup options (argument / environment variabl
   --modules-dir ABSOLUTE_PATH       GAMS_MODULES_DIR
   --plugin-cache-dir PATH           GAMS_WASMTIME_CACHE_DIR
   --devtools[=true|false]           GAMS_DEVTOOLS (Native only; default: false)
-  --custom-titlebar[=true|false]    GAMS_CUSTOM_TITLEBAR (macOS Native preview; default: false)
+  --custom-titlebar[=true|false]    GAMS_CUSTOM_TITLEBAR (default: true on macOS Native only)
   --rpc[=json|human|false]          GAMS_RPC (Native only; default: false)
   --format json|human              GAMS_FORMAT (REPL only; default: json)
   --listen HOST:PORT                GAMS_LISTEN_ADDR (WebServer only)

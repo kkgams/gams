@@ -117,12 +117,15 @@ impl Options {
         let devtools = parse_bool(
             selected("--devtools", "GAMS_DEVTOOLS")?,
             "--devtools / GAMS_DEVTOOLS",
+            false,
         )?;
+        let supports_custom_titlebar = runtime == Runtime::Native && cfg!(target_os = "macos");
         let custom_titlebar = parse_bool(
             selected("--custom-titlebar", "GAMS_CUSTOM_TITLEBAR")?,
             "--custom-titlebar / GAMS_CUSTOM_TITLEBAR",
+            supports_custom_titlebar,
         )?;
-        if custom_titlebar && (runtime != Runtime::Native || !cfg!(target_os = "macos")) {
+        if custom_titlebar && !supports_custom_titlebar {
             return Err("--custom-titlebar is only available in the macOS native runtime".into());
         }
         let rpc = match selected("--rpc", "GAMS_RPC")?.as_deref() {
@@ -209,9 +212,10 @@ fn validate_listen(value: &str) -> Result<(), String> {
     }
 }
 
-fn parse_bool(value: Option<String>, name: &str) -> Result<bool, String> {
+fn parse_bool(value: Option<String>, name: &str, default: bool) -> Result<bool, String> {
     match value.as_deref() {
-        None | Some("false") => Ok(false),
+        None => Ok(default),
+        Some("false") => Ok(false),
         Some("true") => Ok(true),
         Some(_) => Err(format!("{name} must be true or false")),
     }
@@ -222,16 +226,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_titlebar_is_an_opt_in_macos_native_preview() {
-        assert!(!parse(&[], &[]).unwrap().unwrap().custom_titlebar);
-        let env = [("GAMS_CUSTOM_TITLEBAR", "true")];
-        assert!(!parse(&["--custom-titlebar=false"], &env).unwrap().unwrap().custom_titlebar);
+    fn custom_titlebar_defaults_to_enabled_only_on_macos_native() {
+        assert_eq!(options(&[], &[]).custom_titlebar, cfg!(target_os = "macos"));
+        let enabled = [("GAMS_CUSTOM_TITLEBAR", "true")];
+        let disabled = [("GAMS_CUSTOM_TITLEBAR", "false")];
+        assert!(!options(&[], &disabled).custom_titlebar);
+        assert!(!options(&["--custom-titlebar=false"], &enabled).custom_titlebar);
         for args in [&["--runtime", "repl"][..], &["--runtime", "server"][..]] {
-            assert!(parse(args, &env).unwrap_err().contains("macOS native"));
+            assert!(!options(args, &[]).custom_titlebar);
+            assert!(parse(args, &enabled).unwrap_err().contains("macOS native"));
         }
-        for (args, env) in [(&["--custom-titlebar"][..], &[][..]), (&[][..], &env[..])] {
+        for (args, env) in [(&["--custom-titlebar"][..], &disabled[..]), (&[][..], &enabled[..])] {
             if cfg!(target_os = "macos") {
-                assert!(parse(args, env).unwrap().unwrap().custom_titlebar);
+                assert!(options(args, env).custom_titlebar);
             } else {
                 assert!(parse(args, env).unwrap_err().contains("macOS native"));
             }
