@@ -126,6 +126,7 @@ Use context menus for local actions tied to the clicked point/record. Use autoco
 - `form > footer` - actions area inside forms.
 - `input[type="text"]` - standard single-line text input.
 - `input[type="number"]` - numeric input.
+- `input[type="range"]` - slider.
 - `input[type="url"]` - URL input.
 - `input[type="search"]` - search input.
 - `input[type="email"]` - email input.
