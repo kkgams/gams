@@ -67,11 +67,26 @@ struct ViewBridgeInner {
 }
 
 #[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct CallViewRequest {
     id: String,
-    target: String,
-    args: String,
+    #[serde(flatten)]
+    request: ViewRequest,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub(crate) enum ViewRequest {
+    ListControls,
+    ActControl { command: ControlAction },
+    List,
+    Call { target: String, args: String },
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum ControlAction {
+    Click { r#ref: String },
+    Set { r#ref: String, value: String },
 }
 
 pub struct HostState {
@@ -236,7 +251,7 @@ impl ViewBridge {
         Ok(())
     }
 
-    fn call_view(&self, target: String, args: String) -> std::result::Result<String, String> {
+    fn request(&self, request: ViewRequest) -> std::result::Result<String, String> {
         let (id, app_handle, rx) = {
             let mut inner = self
                 .inner
@@ -260,8 +275,7 @@ impl ViewBridge {
 
         let request = CallViewRequest {
             id: id.clone(),
-            target,
-            args,
+            request,
         };
         if let Err(error) = app_handle.emit("gams-runtime-call-view", request) {
             let _ = self.remove_pending(&id);
@@ -394,6 +408,12 @@ impl Runtime {
             fs::remove_file(file).map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    // RPC must wait outside the Store scheduler: a View may itself invoke a plugin.
+    pub(crate) fn request_view(&self, request: ViewRequest) -> Result<serde_json::Value, String> {
+        let reply = self.view_bridge.request(request)?;
+        serde_json::from_str(&reply).map_err(|error| format!("invalid View JSON reply: {error}"))
     }
 
     pub fn mark_call_view_ready(&self) -> Result<(), String> {
@@ -1142,7 +1162,7 @@ fn add_gams_runtime_import(linker: &mut Linker<HostState>, interface_name: &str)
                         .as_ref()
                         .map(|(owner, directory)| Scheduler::begin_view_wait(directory, *owner));
                     let bridge = _cx.data().view_bridge.clone();
-                    match bridge.call_view(target, args) {
+                    match bridge.request(ViewRequest::Call { target, args }) {
                         Ok(value) => {
                             results[0] = Val::Result(Ok(Some(Box::new(Val::String(value)))))
                         }
@@ -2082,6 +2102,42 @@ mod tests {
     };
     use std::fs;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn view_bridge_distinguishes_discovery_from_registered_calls() {
+        use super::{CallViewRequest, ViewRequest};
+        use serde_json::json;
+
+        let payload = |request| {
+            json!(CallViewRequest {
+                id: "v1".into(),
+                request
+            })
+        };
+        assert_eq!(
+            payload(ViewRequest::List),
+            json!({"id":"v1", "action":"list"})
+        );
+        assert_eq!(
+            payload(ViewRequest::ListControls),
+            json!({"id":"v1", "action":"list-controls"})
+        );
+        let command = json!({"ref":"a", "action":"set", "value":"two words"});
+        assert_eq!(
+            payload(ViewRequest::ActControl {
+                command: serde_json::from_value(command.clone()).unwrap()
+            }),
+            json!({"id":"v1", "action":"act-control", "command":command})
+        );
+        let args = r#"[{"path":"a b"},42]"#;
+        assert_eq!(
+            payload(ViewRequest::Call {
+                target: "view.test.run".into(),
+                args: args.into()
+            }),
+            json!({"id":"v1", "action":"call", "target":"view.test.run", "args":args})
+        );
+    }
 
     fn test_preopens(root: &Path) -> Vec<FsPreopen> {
         let mut preopens = vec![

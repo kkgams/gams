@@ -23,8 +23,8 @@ async function loadRuntime(project, handleCommand, projectProgress = []) {
       },
     },
     event: {
-      async listen(name) {
-        calls.push({ event: name })
+      async listen(name, callback) {
+        calls.push({ event: name, callback })
         return () => {}
       },
     },
@@ -187,3 +187,291 @@ test('registered callback methods exclude inherited properties and fail after un
   await assert.rejects(runtime.call('view.callback.toString'),/does not implement/);
   await runtime.unregister('view.callback');await assert.rejects(runtime.call('view.callback.echo'),/Unknown main-thread plugin/);
 });
+
+function viewRequest(calls) {
+  const { callback } = calls.find(call => call.event === "gams-runtime-call-view")
+  return async function request(payload) {
+    const id = `view-call:${calls.length}`
+    await callback({ payload: { id, ...payload } })
+    const response = calls.at(-1)
+    assert.equal(response.command, "runtime_call_view_response")
+    assert.equal(response.args.id, id)
+    const { ok, err } = response.args
+    if (err !== null) {
+      assert.equal(ok, null)
+      throw new Error(err)
+    }
+    return JSON.parse(ok)
+  }
+}
+
+test("call-view bridge lists live own methods and returns JSON from async UI actions", async () => {
+  const { runtime, calls } = await loadRuntime({ config: {}, configFile: "gams.json", modulesDir: "/modules" }, (command, args) => {
+    if (command === "runtime_invoke") return { ok: args }
+    assert.equal(command, "runtime_call_view_response")
+  })
+  await runtime.ready
+  const request = viewRequest(calls)
+  const list = () => request({ action: "list" })
+  const call = (target, ...args) => request({ action: "call", target, args: JSON.stringify(args) })
+  const methods = {
+    async run(...args) { return runtime.invoke("example/run::execute", ...args) },
+    empty() {},
+    fail() { throw new Error("action failed") },
+    get unsafe() { throw new Error("must not execute getters") },
+    count: 42,
+  }
+  runtime.register({ id: "view.test.123", methods, call() { throw new Error("not a registered method") } })
+  runtime.register({ id: "ui.test", methods: { ping: () => ({ err: "not ready" }) } })
+  assert.deepEqual(await list(), [
+    { id: "view.test.123", methods: ["run", "empty", "fail"] },
+    { id: "ui.test", methods: ["ping"] },
+  ])
+  const args = [{ path: "test file", nested: [true, null] }, "雪\n'", 42]
+  assert.deepEqual(await call("view.test.123.run", ...args), { ok: { target: "example/run::execute", args } })
+  assert.equal(await call("view.test.123.empty"), null)
+  await assert.rejects(call("view.test.123.fail"), /action failed/)
+  for (const name of ["constructor", "toString", "missing", "unsafe", "count"]) {
+    await assert.rejects(call(`view.test.123.${name}`), /does not implement/)
+  }
+  await runtime.unregister("view.test.123")
+  await assert.rejects(call("view.test.123.run"), /Unknown main-thread plugin/)
+  assert.deepEqual(await list(), [{ id: "ui.test", methods: ["ping"] }])
+  // Existing browser callbacks have no action tag.
+  assert.deepEqual(await request({ target: "ui.test.ping", args: "[]" }), { err: "not ready" })
+})
+
+async function controlBridge(t, enabled = true) {
+  globalThis.__GAMS_NATIVE_RPC__ = enabled
+  t.after(() => {
+    delete globalThis.__GAMS_NATIVE_RPC__
+    delete globalThis.document
+    delete globalThis.getComputedStyle
+  })
+  const { runtime, calls } = await loadRuntime({ config: {}, configFile: "gams.json", modulesDir: "/modules" }, command => {
+    assert.equal(command, "runtime_call_view_response")
+  })
+  await runtime.ready
+  const request = viewRequest(calls)
+  const layout = controlNode("ui-layout")
+  globalThis.document = {
+    layout, popup: null,
+    querySelector(selector) {
+      if (selector === "body > ui-layout") return layout
+      if (selector.includes("popup-manager")) return this.popup
+      return null
+    },
+    elementFromPoint(x) { return this.boxes[x] },
+    boxes: [],
+  }
+  globalThis.getComputedStyle = node => ({ visibility: "visible", ...node.style })
+  return {
+    layout, runtime,
+    list: () => request({ action: "list-controls" }),
+    act: (ref, action = "click", value) => request({ action: "act-control", command: { ref, action, value } }),
+  }
+}
+
+function controlNode(localName, label, parentElement) {
+  const node = {
+    localName, parentElement, attrs: {}, events: [], children: [], childNodes: [], isConnected: true,
+    getRootNode() { return this.root || document },
+    querySelectorAll() { return this.children },
+    getAttribute(name) { return this.attrs[name] ?? null },
+    getClientRects() { return [this.getBoundingClientRect()] },
+    getBoundingClientRect() { return { x: document.boxes.push(this) - 2, y: 1, width: 2, height: 2 } },
+    contains(hit) { return !this.covered && hit === this },
+    matches(selector) {
+      return selector.split(", ").some(part => part === localName || part === `[role="${this.attrs.role}"]` ||
+        Object.entries(this.attrs).some(([key, value]) => part === `[${key}]` || part === `[${key}="${value}" i]`))
+    },
+    click() { this.events.push("click") },
+    validity: { valid: true },
+    dispatchEvent(event) { assert.ok(event.bubbles); this.events.push(event.type) },
+  }
+  if (label) node.attrs["aria-label"] = label
+  if (parentElement) parentElement.children.push(node)
+  return node
+}
+
+test("Native controls are unavailable without RPC and are not registered plugin methods", async t => {
+  const { runtime, list } = await controlBridge(t, false)
+  await assert.rejects(list(), /Unsupported View request/)
+  await assert.rejects(runtime.call("gams/host.list-controls"), /Unknown main-thread plugin/)
+})
+
+test("control refs are single use, short lived, and scoped to the current popup", async t => {
+  const { layout, list, act } = await controlBridge(t)
+  const button = controlNode("button", "Run", layout)
+  button.attrs["aria-pressed"] = "true"
+  const [first] = await list()
+  assert.equal(first.pressed, true)
+  const [{ ref }] = await list()
+  assert.notEqual(first.ref, ref)
+  await assert.rejects(act(first.ref), /Invalid or expired/)
+  await assert.rejects(act(ref, "set", "x"), /Expected control action/)
+  document.popup = controlNode("view-popup")
+  await assert.rejects(act(ref), /Stale/)
+  const close = controlNode("button", "Close popup")
+  close.root = document.popup.shadowRoot = {
+    host: document.popup, querySelectorAll: () => [close], elementFromPoint: () => close,
+  }
+  const popup = await list()
+  assert.equal(popup.length, 1)
+  assert.equal(popup[0].popup, true)
+  assert.deepEqual(await act(popup[0].ref), { dispatched: true })
+  assert.deepEqual(close.events, ["click"])
+  await assert.rejects(act(popup[0].ref), /Invalid or expired/)
+  document.popup.isClosing = true
+  assert.deepEqual(await list(), [])
+  document.popup = null
+  const [last] = await list()
+  t.mock.method(performance, "now", () => Number.MAX_SAFE_INTEGER)
+  await assert.rejects(act(last.ref), /Invalid or expired/)
+  assert.deepEqual(button.events, [])
+})
+
+test("control discovery excludes sensitive and hidden fields; stale, inert and disabled controls cannot act", async t => {
+  const { layout, list, act } = await controlBridge(t)
+  for (const type of ["password", "file", "hidden", "text"]) {
+    const node = controlNode("input", type === "text" ? "API key" : "Private", layout)
+    node.type = type
+    Object.defineProperty(node, "value", { get() { throw new Error("must not read field") } })
+  }
+  controlNode("button", "Hidden", layout).attrs.hidden = ""
+  controlNode("button", "Restricted", layout).attrs["data-sensitive"] = ""
+  controlNode("button", "Invisible", layout).style = { opacity: "0" }
+  controlNode("button", "Covered", layout).covered = true
+  controlNode("textarea", null, layout).childNodes.push({ nodeType: 3, nodeValue: "not a label" })
+  const button = controlNode("button", "Edit", layout)
+  const unavailable = controlNode("button", "Delete", layout)
+  unavailable.attrs["aria-disabled"] = "true"
+  const controls = await list()
+  assert.deepEqual(controls.map(c => [c.label, c.disabled]), [["Edit", false], ["Delete", true]])
+  await assert.rejects(act(controls[1].ref), /unavailable/)
+  for (const change of [() => { layout.attrs.inert = "" }, () => { button.attrs.disabled = "" },
+    () => { button.attrs["aria-label"] = "Replace" }, () => { button.isConnected = false }]) {
+    const [{ ref }] = await list()
+    change()
+    await assert.rejects(act(ref), /Stale/)
+    delete layout.attrs.inert
+    delete button.attrs.disabled
+  }
+  assert.deepEqual(button.events, [])
+  assert.deepEqual(unavailable.events, [])
+})
+
+test("set validates option membership and field constraints, then dispatches input and change", async t => {
+  const { layout, list, act } = await controlBridge(t)
+  const select = controlNode("select", null, layout)
+  select.name = "view"
+  select.options = ["first", "second", "disabled", "hidden"].map(value => {
+    const option = controlNode("option", null, select)
+    if (["disabled", "hidden"].includes(value)) option.attrs[value] = ""
+    return Object.assign(option, { label: value.toUpperCase(), value, selected: value === "first" })
+  })
+  Object.defineProperty(select, "value", {
+    get() { return this.options.find(option => option.selected).value },
+    set(value) { for (const option of this.options) option.selected = option.value === value },
+  })
+  const input = controlNode("input", null, layout)
+  const label = controlNode("label")
+  label.childNodes.push({ nodeType: 3, nodeValue: "Width" })
+  Object.assign(input, { labels: [label], type: "number", value: "2" })
+  const [picker, field] = await list()
+  assert.equal(field.label, "Width")
+  assert.equal(field.value, "2")
+  assert.equal(picker.label, "view")
+  assert.equal(picker.value, "first")
+  assert.deepEqual(picker.options.map(o => [o.label, o.disabled]), [["FIRST", false], ["SECOND", false], ["DISABLED", true]])
+  for (const value of ["disabled", "hidden", "absent"]) {
+    const [control] = await list()
+    await assert.rejects(act(control.ref, "set", value), /enabled option/)
+  }
+  assert.deepEqual(select.events, [])
+  const [choice, edit] = await list()
+  await act(choice.ref, "set", "second")
+  assert.deepEqual(select.events, ["input", "change"])
+  input.validity.valid = false
+  await assert.rejects(act(edit.ref, "set", "-1"), /Invalid control value/)
+  assert.equal(input.value, "2")
+  assert.deepEqual(input.events, [])
+  input.validity.valid = true
+  const [, next] = await list()
+  await act(next.ref, "set", "3")
+  assert.equal(input.value, "3")
+  assert.deepEqual(input.events, ["input", "change"])
+  const [, changed] = await list()
+  input.type = "password"
+  await assert.rejects(act(changed.ref, "set", "4"), /Stale/)
+  input.type = "number"
+  input.readOnly = true
+  const [, locked] = await list()
+  await assert.rejects(act(locked.ref, "set", "4"), /unavailable/)
+  input.readOnly = false
+  input.dispatchEvent = event => {
+    input.events.push(event.type)
+    input.isConnected = false
+  }
+  const [, replaced] = await list()
+  await assert.rejects(act(replaced.ref, "set", "4"), /change not dispatched/)
+  assert.deepEqual(input.events, ["input", "change", "input"])
+})
+
+function selectableRow(parent, selected, ...values) {
+  const row = controlNode("tr", null, parent)
+  row.attrs = { tabindex: selected ? "0" : "-1", "aria-selected": String(selected) }
+  row.cells = row.children
+  for (const nodeValue of values) controlNode("td", null, row).childNodes.push({ nodeType: 3, nodeValue })
+  return row
+}
+
+test("Native RPC treats only focusable selectable rows as click targets and rechecks their labels and state", async t => {
+  const { layout, list, act } = await controlBridge(t)
+  delete selectableRow(layout, false, "Static").attrs.tabindex
+  delete selectableRow(layout, false, "Header").attrs["aria-selected"]
+  const first = selectableRow(layout, true, "1", "Setup")
+  first.attrs["aria-disabled"] = "true"
+  const second = selectableRow(layout, false, "2", "Update")
+  const controls = await list()
+  assert.deepEqual(controls.map(c => [c.role, c.label, c.selected, c.action]), [
+    ["row", "1 Setup", true, "click"], ["row", "2 Update", false, "click"],
+  ])
+  await assert.rejects(act(controls[0].ref), /unavailable/)
+  await assert.rejects(act(controls[1].ref, "set", "x"), /Expected control action 'click'/)
+  await act(controls[1].ref)
+  assert.deepEqual(second.events, ["click"])
+  const [, changed] = await list()
+  second.cells[1].childNodes[0].nodeValue = "Other"
+  await assert.rejects(act(changed.ref), /Stale/)
+  const [, staticRow] = await list()
+  delete second.attrs.tabindex
+  await assert.rejects(act(staticRow.ref), /Stale/)
+  assert.deepEqual(second.events, ["click"])
+})
+
+test("popup row labels omit icons, hidden or sensitive cells, and nested controls", async t => {
+  const { layout, list, act } = await controlBridge(t)
+  selectableRow(layout, false, "Background")
+  document.popup = controlNode("view-popup")
+  const row = selectableRow(document.popup, false, "  assets  ", "Folder", "hidden", "restricted", "masked", "covered")
+  row.attrs.tabindex = "0"
+  const [name, type, hidden, restricted, masked, covered] = row.cells
+  const icon = controlNode("i")
+  icon.nodeType = 1
+  icon.childNodes.push({ nodeType: 3, nodeValue: "folder_open" })
+  name.childNodes.unshift({ nodeType: 3, nodeValue: "\u00a0\u00a0" }, icon)
+  const field = controlNode("textarea")
+  field.nodeType = 1
+  field.childNodes.push({ nodeType: 3, nodeValue: "field content" })
+  type.childNodes.push(field)
+  hidden.attrs["aria-hidden"] = "true"
+  restricted.attrs["data-sensitive"] = ""
+  masked.style = { webkitTextSecurity: "disc" }
+  covered.covered = true
+  selectableRow(document.popup, true, "").attrs["aria-label"] = "no visible cell text"
+  const controls = await list()
+  assert.deepEqual(controls.map(c => [c.label, c.popup]), [["assets Folder", true]])
+  await act(controls[0].ref)
+  assert.deepEqual(row.events, ["click"])
+})

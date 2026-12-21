@@ -8,6 +8,12 @@ function assertArray(value, name) {
     if (!Array.isArray(value)) throw new Error(`${name} must be an array`)
 }
 
+function registeredMethod(methods, name) {
+    if (!methods) return null
+    const descriptor = Object.getOwnPropertyDescriptor(methods, name)
+    return descriptor && typeof descriptor.value === "function" ? descriptor.value : null
+}
+
 export class Runtime {
     #callViewListenerReady = null
     #mainPlugins = new Map()
@@ -38,14 +44,17 @@ export class Runtime {
     }
 
     async #setupCallViewBridge() {
-        await listenEvent("gams-runtime-call-view", async (event) => {
+        await listenEvent("gams-runtime-call-view", async (event, nativeControl) => {
             const payload = event.payload
             try {
                 if (!payload || typeof payload !== "object") throw new Error("call-view payload must be an object")
                 assertString(payload.id, "call-view payload id")
-                assertString(payload.target, "call-view payload target")
-                assertString(payload.args, "call-view payload args")
-                const ok = await this.#callView(payload.target, payload.args)
+                let ok
+                if (nativeControl) ok = JSON.stringify(nativeControl())
+                else if (payload.action === "list") ok = JSON.stringify(this.#listViews())
+                else if (payload.action === "call" || payload.action === undefined)
+                    ok = await this.#callView(payload.target, payload.args)
+                else throw new Error("Unsupported View request")
                 await invokeCommand("runtime_call_view_response", {
                     id: payload.id,
                     ok,
@@ -142,13 +151,22 @@ export class Runtime {
         return await invokeCommand("runtime_load_from_bytes", { bytes: Array.from(bytes), path })
     }
 
+    #listViews() {
+        return Array.from(this.#mainPlugins, ([id, { methods }]) => ({
+            id,
+            methods: methods ? Object.getOwnPropertyNames(methods).filter(name =>
+                name.length > 0 && !name.includes(".") && registeredMethod(methods, name),
+            ) : [],
+        }))
+    }
+
     async #callView(target, args) {
         assertString(target, "runtime.callView target")
         assertString(args, "runtime.callView args")
 
         const parsedArgs = JSON.parse(args)
         assertArray(parsedArgs, "runtime.callView args JSON")
-        return JSON.stringify(await this.call(target, ...parsedArgs))
+        return JSON.stringify((await this.call(target, ...parsedArgs)) ?? null)
     }
 
     setProjectConfig(config) {
@@ -254,11 +272,9 @@ export class Runtime {
 
     async call(target, ...args) {
         const parts = target.split(".")
-        if (parts.length < 2) {
-            throw Error(`${target} mutst be in form of "plugin.method"`)
-        }
         const method = parts.pop()
         const pluginId = parts.join(".")
+        if (!pluginId || !method) throw new Error(`${target} must be in the form "plugin.method"`)
 
         console.log("runtime.call", pluginId, method, args)
         const plugin = this.#mainPlugins.get(pluginId)
@@ -267,12 +283,8 @@ export class Runtime {
             throw new Error(`Unknown main-thread plugin '${pluginId}'`)
         }
 
-        if (typeof plugin.call === "function") {
-            return await plugin.call(method, input, this.createMainContext(plugin.id))
-        }
-
-        const fn = plugin.methods && Object.hasOwn(plugin.methods, method) ? plugin.methods[method] : null
-        if (typeof fn !== "function") {
+        const fn = registeredMethod(plugin.methods, method)
+        if (!fn) {
             throw new Error(`Main-thread plugin '${plugin.id}' does not implement method '${method}'`)
         }
 

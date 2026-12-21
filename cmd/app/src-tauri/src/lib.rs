@@ -465,6 +465,11 @@ fn run_native(options: options::Options) -> anyhow::Result<()> {
 
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+            let window = if options.rpc.is_some() {
+                window.initialization_script("globalThis.__GAMS_NATIVE_RPC__ = true;")
+            } else {
+                window
+            };
             let window = if options.custom_titlebar {
                 app.add_capability(include_str!("../capabilities/desktop-titlebar.json"))?;
                 window

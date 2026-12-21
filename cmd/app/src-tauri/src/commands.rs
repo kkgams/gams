@@ -1,4 +1,4 @@
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, ViewRequest};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -110,6 +110,51 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
+const RPC_COMMANDS: &[Command] = &[
+    Command {
+        name: "gams/host::list-controls",
+        description: "List named controls in the Native workspace or active popup; replaces previous refs.",
+        arguments: &[],
+        result: "Array of controls with ref, role, label, action and current state. Refs last 30 seconds.",
+    },
+    Command {
+        name: "gams/host::act-control",
+        description: "Dispatch one action using a current ref from gams/host::list-controls.",
+        arguments: &[Argument {
+            name: "command",
+            kind: "object",
+            description: r#"{"ref":"…","action":"click"} or {"ref":"…","action":"set","value":"…"}."#,
+            optional: false,
+        }],
+        result: "{dispatched: true} indicates event dispatch, not completion of the UI operation.",
+    },
+    Command {
+        name: "gams/host::list-views",
+        description: "List registered Views and UI services in this Native window.",
+        arguments: &[],
+        result: "Array of live plugin IDs and their method names: [{id, methods}].",
+    },
+    Command {
+        name: "gams/host::call-view",
+        description: "Call a registered method in this Native window; see gams/host::list-views.",
+        arguments: &[
+            Argument {
+                name: "target",
+                kind: "string",
+                description: "Registered plugin ID followed by a dot and method name.",
+                optional: false,
+            },
+            Argument {
+                name: "args",
+                kind: "array",
+                description: "JSON array of positional arguments; use [] for none.",
+                optional: false,
+            },
+        ],
+        result: "Method's JSON result, or null for no return value.",
+    },
+];
+
 #[derive(Clone)]
 pub struct Commands {
     pub runtime: Runtime,
@@ -119,7 +164,16 @@ pub struct Commands {
 
 impl Commands {
     pub fn invoke(&self, target: &str, args: Vec<Value>) -> Result<Value, String> {
-        let Some(command) = COMMANDS.iter().find(|command| command.name == target) else {
+        self.dispatch(target, args, &[])
+    }
+
+    pub fn invoke_rpc(&self, target: &str, args: Vec<Value>) -> Result<Value, String> {
+        self.dispatch(target, args, RPC_COMMANDS)
+    }
+
+    fn dispatch(&self, target: &str, args: Vec<Value>, extra: &[Command]) -> Result<Value, String> {
+        let catalog = || COMMANDS.iter().chain(extra);
+        let Some(command) = catalog().find(|command| command.name == target) else {
             if target.starts_with("gams/host::") {
                 return Err(format!(
                     "Unknown GAMS command '{target}'; use gams/host::help"
@@ -132,14 +186,34 @@ impl Commands {
             "gams/host::help" => {
                 if let Some(name) = args.first() {
                     let name = name.as_str().expect("validated command argument");
-                    let command = COMMANDS
-                        .iter()
+                    let command = catalog()
                         .find(|command| command.name == name)
                         .ok_or_else(|| format!("Unknown GAMS command '{name}'"))?;
                     serde_json::to_value(command).map_err(|error| error.to_string())
                 } else {
-                    serde_json::to_value(COMMANDS).map_err(|error| error.to_string())
+                    serde_json::to_value(catalog().collect::<Vec<_>>())
+                        .map_err(|error| error.to_string())
                 }
+            }
+            "gams/host::list-controls" => self.runtime.request_view(ViewRequest::ListControls),
+            "gams/host::act-control" => {
+                let command =
+                    serde_json::from_value(args.into_iter().next().expect("validated command"))
+                        .map_err(|error| format!("invalid control command: {error}"))?;
+                self.runtime
+                    .request_view(ViewRequest::ActControl { command })
+            }
+            "gams/host::list-views" => self.runtime.request_view(ViewRequest::List),
+            "gams/host::call-view" => {
+                let target = args[0].as_str().expect("validated target");
+                if !matches!(target.rsplit_once('.'), Some((id, method)) if !id.is_empty() && !method.is_empty())
+                {
+                    return Err("gams/host::call-view expects a plugin-id.method target".into());
+                }
+                self.runtime.request_view(ViewRequest::Call {
+                    target: target.into(),
+                    args: args[1].to_string(),
+                })
             }
             "gams/host::load-plugins" => {
                 let paths = args[0]
@@ -217,6 +291,7 @@ fn validate_arguments(command: &Command, args: &[Value]) -> Result<(), String> {
         let valid = match argument.kind {
             "string" => value.is_string(),
             "object" => value.is_object(),
+            "array" => value.is_array(),
             "unsigned integer" => value.as_u64().is_some(),
             "array of strings" => value.as_array().is_some_and(|values| {
                 !values.is_empty()
@@ -242,10 +317,11 @@ mod tests {
 
     #[test]
     fn catalog_is_unique_and_validates_every_command() {
+        let catalog = COMMANDS.iter().chain(RPC_COMMANDS);
         let names: std::collections::BTreeSet<_> =
-            COMMANDS.iter().map(|command| command.name).collect();
-        assert_eq!(names.len(), COMMANDS.len());
-        for command in COMMANDS {
+            catalog.clone().map(|command| command.name).collect();
+        assert_eq!(names.len(), COMMANDS.len() + RPC_COMMANDS.len());
+        for command in catalog {
             assert!(
                 validate_arguments(command, &vec![Value::Null; command.arguments.len() + 1])
                     .is_err()
@@ -256,6 +332,70 @@ mod tests {
                 assert!(validate_arguments(command, &[]).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn view_commands_are_local_rpc_only_and_validate_before_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let commands = Commands {
+            runtime: Runtime::new_at(root.path().into(), vec![]).unwrap(),
+            root: root.path().into(),
+            config_file: "gams.json".into(),
+        };
+        let call = "gams/host::call-view";
+        let act = "gams/host::act-control";
+        for name in [
+            call,
+            "gams/host::list-views",
+            act,
+            "gams/host::list-controls",
+        ] {
+            assert!(commands
+                .invoke(name, vec![])
+                .unwrap_err()
+                .contains("Unknown GAMS command"));
+            assert!(commands
+                .invoke("gams/host::help", vec![json!(name)])
+                .is_err());
+            let description = commands
+                .invoke_rpc("gams/host::help", vec![json!(name)])
+                .unwrap();
+            assert_eq!(description["name"], name);
+        }
+        for command in [
+            json!({"ref":"a", "action":"click", "selector":"button"}),
+            json!({"ref":"a", "action":"click", "value":false}),
+            json!({"ref":"a", "action":"set", "value":12}),
+            json!({"ref":"a", "action":"set"}),
+            json!({"ref":"a", "action":"script"}),
+            json!({"action":"click"}),
+        ] {
+            assert!(commands
+                .invoke_rpc(act, vec![command])
+                .unwrap_err()
+                .contains("invalid control command"));
+        }
+        assert!(commands
+            .invoke_rpc(act, vec![json!({"ref":"a", "action":"click"})])
+            .unwrap_err()
+            .contains("not attached"));
+        for target in ["", "plugin", ".method", "plugin."] {
+            assert!(commands
+                .invoke_rpc(call, vec![json!(target), json!([])])
+                .unwrap_err()
+                .contains("plugin-id.method"));
+        }
+        assert!(commands
+            .invoke_rpc(call, vec![json!("ui.test.run"), json!({})])
+            .unwrap_err()
+            .contains("must be array"));
+        assert!(commands
+            .invoke_rpc(
+                call,
+                vec![json!("ui.test.run"), json!([{"path":"a b"}, 42])]
+            )
+            .unwrap_err()
+            .contains("not attached"));
     }
 
     #[test]

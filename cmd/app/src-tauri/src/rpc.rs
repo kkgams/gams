@@ -72,7 +72,7 @@ async fn serve(
         let result = match repl::parse(&line) {
             Ok(call) => {
                 let commands = commands.clone();
-                tokio::task::spawn_blocking(move || commands.invoke(&call.target, call.args))
+                tokio::task::spawn_blocking(move || commands.invoke_rpc(&call.target, call.args))
                     .await
                     .map_err(|error| {
                         io::Error::other(format!("RPC invocation task failed: {error}"))
@@ -312,7 +312,15 @@ mod tests {
             assert!(responses[1]["error"]["message"].is_string());
             assert!(responses[2]["error"]["message"].is_string());
             assert_eq!(responses[3], json!({"ok":3}));
-            assert_eq!(responses[4]["ok"].as_array().unwrap().len(), 9);
+            let catalog = responses[4]["ok"].as_array().unwrap();
+            for name in [
+                "gams/host::list-views",
+                "gams/host::call-view",
+                "gams/host::list-controls",
+                "gams/host::act-control",
+            ] {
+                assert!(catalog.iter().any(|entry| entry["name"] == name));
+            }
             let second = connect(&server.endpoint).await;
             let (read, mut write) = tokio::io::split(second);
             write.write_all(b"next\n").await.unwrap();
